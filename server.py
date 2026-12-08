@@ -23,6 +23,7 @@ import threading
 HOST = "0.0.0.0"          # Bind to all interfaces (assignment requirement)
 RECV_SIZE = 4096          # Bytes requested from each recv() call
 MAX_PLAYERS = 2
+GRACE_SECONDS = 60        # Reconnect grace period for a dropped player
 MIN_PORT = 1024
 MAX_PORT = 65535
 
@@ -163,8 +164,9 @@ class GameServer:
     bytes from two threads from interleaving on one socket.
     """
 
-    def __init__(self, port):
+    def __init__(self, port, grace_seconds=GRACE_SECONDS):
         self.port = port
+        self.grace_seconds = grace_seconds
         self.listen_sock = None
 
         # Shared state (concurrency_design.md section 2). Every read and
@@ -176,6 +178,9 @@ class GameServer:
         self.round_scores = {"X": 0, "O": 0}
         self.player_names = {}                   # role -> alias (CONNECT)
         self.game_state = INIT                   # current FSM state
+        # Seats held for players whose socket dropped mid-game
+        # (TEMPORARILY_DISCONNECTED): role -> {"name": alias, "timer": Timer}
+        self.disconnected = {}
 
     # -- FSM ---------------------------------------------------------------
     def _set_state(self, new_state):
@@ -206,13 +211,40 @@ class GameServer:
                 failed.append(role)
         return failed
 
-    def _broadcast_state_locked(self):
-        """Broadcast the board and whose turn it is (STATE_UPDATE)."""
-        return self._broadcast_locked({
+    def _broadcast_state_locked(self, **extra):
+        """Broadcast board, scores and whose turn it is (STATE_UPDATE).
+
+        extra adds optional fields such as paused=True and notice="...".
+        """
+        message = {
             "msg_type": "STATE_UPDATE",
             "board": self.game_board,
             "active_turn": self.active_turn,
-        })
+            "scores": dict(self.round_scores),
+        }
+        message.update(extra)
+        return self._broadcast_locked(message)
+
+    def _broadcast_resume_locked(self, notice):
+        """Send STATE_RESUME (board, scores, turn) to every connected player.
+
+        Returns the roles whose send failed.
+        """
+        failed = []
+        for role in list(self.connected_clients):
+            ok = self._send_locked(role, {
+                "msg_type": "STATE_RESUME",
+                "assigned_role": role,
+                "opponent_name": self.player_names.get(other_role(role),
+                                                       "Opponent"),
+                "board": self.game_board,
+                "scores": dict(self.round_scores),
+                "active_turn": self.active_turn,
+                "notice": notice,
+            })
+            if not ok:
+                failed.append(role)
+        return failed
 
     def _broadcast_game_over_locked(self, reason, winner):
         """Broadcast GAME_OVER including the current scores."""
@@ -240,12 +272,23 @@ class GameServer:
         The first client gets X; a later client takes whichever role is free.
         """
         with self.game_state_lock:
+            # Returning player? Only an alias that is currently held in
+            # TEMPORARILY_DISCONNECTED may re-attach (no hijacking a live seat).
+            for held_role, entry in self.disconnected.items():
+                if entry["name"] == player_name:
+                    return self._reattach_locked(held_role, sock)
+            live_names = [self.player_names[r] for r in self.connected_clients]
+            if player_name in live_names:
+                self._reject_locked(sock, "That player name is already in "
+                                          "use. Choose a different name.")
+                return None
+            if self.disconnected:
+                self._reject_locked(sock, "A match is in progress and the "
+                                          "free seat is reserved for the "
+                                          "disconnected player.")
+                return None
             if len(self.connected_clients) >= MAX_PLAYERS:
-                try:
-                    send_message(sock, {"msg_type": "ERROR",
-                                        "error_message": "Game room is full."})
-                except OSError:
-                    pass
+                self._reject_locked(sock, "Game room is full.")
                 return None
 
             role = "X" if "X" not in self.connected_clients else "O"
@@ -261,6 +304,14 @@ class GameServer:
                 # Client 2 connects: WAITING_FOR_PLAYERS -> GAME_START.
                 self._start_game_locked()
             return role
+
+    @staticmethod
+    def _reject_locked(sock, text):
+        """Send an ERROR to a connection that is not being admitted."""
+        try:
+            send_message(sock, {"msg_type": "ERROR", "error_message": text})
+        except OSError:
+            pass
 
     def _send_lobby_wait_locked(self):
         """Tell the lone connected player that we are waiting for Player 2."""
@@ -283,13 +334,16 @@ class GameServer:
         self._set_state(PLAYER_TURN)
         failed = self._broadcast_state_locked()
         if failed:
-            self._handle_departure_locked(failed[0])
+            self._connection_lost_locked(failed[0], "send failure")
 
     # -- Move processing ---------------------------------------------------
     def _validate_move_locked(self, sender_role, message):
         """Return an error string if the MOVE is not acceptable, else None."""
         if self.game_state != PLAYER_TURN:
             return "Game is not in progress."
+        if self.disconnected:
+            return ("Game paused: waiting for the disconnected player to "
+                    "reconnect.")
 
         role = message.get("role")
         row = message.get("row")
@@ -341,7 +395,7 @@ class GameServer:
                 self._set_state(PLAYER_TURN)
                 failed = self._broadcast_state_locked()  # 4. broadcast
                 if failed:
-                    self._handle_departure_locked(failed[0])
+                    self._connection_lost_locked(failed[0], "send failure")
         # 5. lock released by leaving the with-block
 
     def _finish_round_locked(self, reason, winner):
@@ -354,27 +408,112 @@ class GameServer:
         self._cleanup_locked(reset_scores=False)
 
     # -- Disconnects and cleanup -------------------------------------------
-    def _handle_departure_locked(self, role):
-        """Remove a player; forfeit the game if one was in progress."""
-        sock = self.connected_clients.pop(role, None)
-        if sock is None:
-            return  # already handled by another thread
-        name = self.player_names.pop(role, "?")
-        print(f"[SERVER] '{name}' ({role}) disconnected")
+    @staticmethod
+    def _close_sock(sock):
+        """Shut down and close a socket, ignoring errors."""
         try:
             sock.shutdown(socket.SHUT_RDWR)  # wake any thread in recv()
         except OSError:
             pass
-        sock.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
 
+    def _cancel_held_locked(self):
+        """Cancel every grace timer and forget the held seats."""
+        for held_role, entry in list(self.disconnected.items()):
+            entry["timer"].cancel()
+            self.player_names.pop(held_role, None)
+        self.disconnected.clear()
+
+    def _connection_lost_locked(self, role, reason):
+        """A socket died unexpectedly (reset, broken pipe, EOF, send failure).
+
+        Mid-game with both players present, hold the seat (state is kept in
+        memory) instead of ending the match. Otherwise fall back to a normal
+        departure.
+        """
+        sock = self.connected_clients.get(role)
+        if sock is None:
+            return
+        both_live = other_role(role) in self.connected_clients
+        if self.game_state == PLAYER_TURN and both_live:
+            self._hold_seat_locked(role, reason)
+        else:
+            print(f"[SERVER] Connection lost for {role} ({reason})")
+            self._handle_departure_locked(role)
+
+    def _hold_seat_locked(self, role, reason):
+        """PLAYER_TURN: mark role TEMPORARILY_DISCONNECTED and start the timer."""
+        sock = self.connected_clients.pop(role)
+        self._close_sock(sock)
+        name = self.player_names.get(role, "?")
+        timer = threading.Timer(self.grace_seconds, self._grace_expired,
+                                args=(role,))
+        timer.daemon = True
+        self.disconnected[role] = {"name": name, "timer": timer}
+        timer.start()
+        print(f"[SERVER] '{name}' ({role}) connection lost ({reason}) -> "
+              f"TEMPORARILY_DISCONNECTED; holding game state for "
+              f"{self.grace_seconds}s")
+        print(f"[SERVER] State held in memory: board={self.game_board} "
+              f"scores={self.round_scores} turn={self.active_turn}")
+        failed = self._broadcast_state_locked(
+            paused=True,
+            notice=(f"{name} ({role}) disconnected. Waiting up to "
+                    f"{self.grace_seconds}s for reconnect..."))
+        if failed:
+            self._connection_lost_locked(failed[0], "send failure")
+
+    def _reattach_locked(self, role, sock):
+        """Bind a returning player's new socket to the held seat."""
+        entry = self.disconnected.pop(role)
+        entry["timer"].cancel()
+        self.connected_clients[role] = sock
+        print(f"[SERVER] '{entry['name']}' ({role}) reconnected; new socket "
+              f"re-bound to the active session; grace timer cancelled")
+        failed = self._broadcast_resume_locked(
+            f"{entry['name']} ({role}) reconnected. Game resumed.")
+        print(f"[SERVER] STATE_RESUME sent: board={self.game_board} "
+              f"scores={self.round_scores} turn={self.active_turn}")
+        if failed:
+            self._connection_lost_locked(failed[0], "send failure")
+        return role
+
+    def _grace_expired(self, role):
+        """Timer thread: the player never came back, so forfeit the match."""
+        with self.game_state_lock:
+            entry = self.disconnected.get(role)
+            if entry is None or entry["timer"] is not threading.current_thread():
+                return  # already reconnected or superseded
+            print(f"[SERVER] Grace period expired for '{entry['name']}' "
+                  f"({role}); ending the match")
+            self.disconnected.pop(role)
+            self.player_names.pop(role, None)
+            self._end_match_locked()
+
+    def _end_match_locked(self):
+        """Forfeit any game in progress, then reset for a new opponent."""
         remaining = list(self.connected_clients)
-        if self.game_state in (PLAYER_TURN, EVALUATE_MOVE) and remaining:
-            # Any client disconnects -> GAME_OVER by forfeit.
+        if self.game_state in (PLAYER_TURN, EVALUATE_MOVE):
             self._set_state(GAME_OVER)
             self.active_turn = "NONE"
-            self._broadcast_game_over_locked("FORFEIT", remaining[0])
+            if remaining:
+                self._broadcast_game_over_locked("FORFEIT", remaining[0])
         # A new opponent means a fresh scoreboard.
         self._cleanup_locked(reset_scores=True)
+
+    def _handle_departure_locked(self, role):
+        """Remove a player for good; forfeit the game if one was in progress."""
+        sock = self.connected_clients.pop(role, None)
+        if sock is None:
+            return  # already handled by another thread
+        name = self.player_names.pop(role, "?")
+        print(f"[SERVER] '{name}' ({role}) left the game")
+        self._close_sock(sock)
+        self._cancel_held_locked()  # nobody is left to wait for
+        self._end_match_locked()
 
     def _cleanup_locked(self, reset_scores):
         """CLEANUP: reset the board, then return to WAITING_FOR_PLAYERS."""
@@ -391,11 +530,19 @@ class GameServer:
         elif count == 1:
             self._send_lobby_wait_locked()  # remaining player waits
 
-    def _remove_client(self, role, sock):
-        """Thread exit path: drop the client if it is still registered."""
+    def _remove_client(self, role, sock, reason):
+        """Thread exit path: drop or hold the client if still registered.
+
+        reason "QUIT" is an intentional DISCONNECT (forfeit). Anything else
+        (EOF, ConnectionResetError, BrokenPipeError...) is an unexpected loss
+        that gets the reconnect grace period.
+        """
         with self.game_state_lock:
             if role is not None and self.connected_clients.get(role) is sock:
-                self._handle_departure_locked(role)
+                if reason == "QUIT":
+                    self._handle_departure_locked(role)
+                else:
+                    self._connection_lost_locked(role, reason)
                 return
         try:
             sock.close()
@@ -408,6 +555,7 @@ class GameServer:
         print(f"[SERVER] Connection from {addr[0]}:{addr[1]}")
         reader = LineReader(sock)
         role = None
+        reason = "EOF"
         try:
             player_name = self._read_connect(sock, reader)
             if player_name is None:
@@ -415,12 +563,14 @@ class GameServer:
             role = self.register_client(sock, player_name)
             if role is None:
                 return
-            self._game_loop(sock, reader, role)
+            reason = self._game_loop(sock, reader, role)
         except OSError as exc:
             # Covers ConnectionResetError and BrokenPipeError (abrupt loss).
-            print(f"[SERVER] Connection error on {addr[0]}:{addr[1]}: {exc}")
+            reason = type(exc).__name__
+            print(f"[SERVER] Connection error on {addr[0]}:{addr[1]}: "
+                  f"{reason}: {exc}")
         finally:
-            self._remove_client(role, sock)
+            self._remove_client(role, sock, reason)
 
     def _read_connect(self, sock, reader):
         """Read the first message, which must be a valid CONNECT."""
@@ -440,7 +590,11 @@ class GameServer:
         return name.strip()
 
     def _game_loop(self, sock, reader, role):
-        """Process MOVE / DISCONNECT messages until the client leaves."""
+        """Process MOVE / DISCONNECT messages until the client leaves.
+
+        Returns "QUIT" for an intentional DISCONNECT or "EOF" when the peer
+        closed the connection without saying goodbye.
+        """
         while True:
             try:
                 message = reader.read_message()
@@ -448,13 +602,13 @@ class GameServer:
                 self._send_error(sock, f"Malformed message: {exc}.")
                 continue
             if message is None:
-                return  # 0-byte EOF -> treated as a forfeit by the caller
+                return "EOF"  # 0-byte EOF -> grace period applies
 
             msg_type = message.get("msg_type")
             if msg_type == "MOVE":
                 self.handle_move(sock, role, message)
             elif msg_type == "DISCONNECT":
-                return  # graceful quit -> forfeit handled by the caller
+                return "QUIT"  # intentional quit -> forfeit
             else:
                 self._send_error(sock, "Malformed message: unexpected "
                                        "msg_type.")
@@ -493,6 +647,7 @@ class GameServer:
                 except OSError:
                     pass
             self.connected_clients.clear()
+            self._cancel_held_locked()
         self.listen_sock.close()
 
 
@@ -505,12 +660,16 @@ def parse_args():
                         metavar="PORT",
                         help=f"listening port ({MIN_PORT}-{MAX_PORT}); "
                              "binds to 0.0.0.0")
+    parser.add_argument("-g", "--grace", type=int, default=GRACE_SECONDS,
+                        metavar="SECONDS",
+                        help="reconnect grace period for a dropped player "
+                             f"(default {GRACE_SECONDS})")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    server = GameServer(args.port)
+    server = GameServer(args.port, args.grace)
     try:
         server.run()
     except OSError as exc:
