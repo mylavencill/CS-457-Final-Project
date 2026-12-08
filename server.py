@@ -629,6 +629,9 @@ class GameServer:
         try:
             while True:
                 conn, addr = self.listen_sock.accept()
+                # Send each small JSON message immediately instead of letting
+                # Nagle's algorithm coalesce it (keeps latency predictable).
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 thread = threading.Thread(target=self.handle_client,
                                           args=(conn, addr), daemon=True)
                 thread.start()
