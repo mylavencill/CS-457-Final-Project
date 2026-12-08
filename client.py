@@ -12,6 +12,7 @@ Usage:
 import argparse
 import json
 import socket
+import struct
 import sys
 
 RECV_SIZE = 4096          # Bytes requested from each recv() call
@@ -154,8 +155,12 @@ class GameClient:
                 if not self.handle_message(message):
                     return
         except KeyboardInterrupt:
-            print("\nQuitting...")
-            self.send_disconnect()
+            # Ctrl+C simulates an abrupt connection loss: no DISCONNECT is
+            # sent, and the socket is reset so the server sees the drop and
+            # holds this player's seat for the reconnect grace period.
+            print("\nConnection dropped. Re-run client.py with the same "
+                  "player name to rejoin your game.")
+            self.abort_connection()
         except OSError as exc:
             print(f"[ERROR] Lost connection to server: {exc}")
         finally:
@@ -171,6 +176,8 @@ class GameClient:
             self.on_game_start(message)
         elif msg_type == "STATE_UPDATE":
             return self.on_state_update(message)
+        elif msg_type == "STATE_RESUME":
+            return self.on_state_resume(message)
         elif msg_type == "GAME_OVER":
             self.on_game_over(message)
         elif msg_type == "ERROR":
@@ -189,12 +196,49 @@ class GameClient:
         print("\n=== Game Start ===")
         print(f"You are {self.role}. Opponent: {self.opponent_name}")
 
+    def update_scores(self, message):
+        """Adopt the server's scores when the message carries them."""
+        scores = message.get("scores")
+        if isinstance(scores, dict):
+            self.scores = {"X": scores.get("X", 0), "O": scores.get("O", 0)}
+
     def on_state_update(self, message):
         board = message.get("board")
         turn = message.get("active_turn")
         if not self.is_valid_board(board):
             print("[WARN] Ignoring STATE_UPDATE with an invalid board.")
             return True
+        self.update_scores(message)
+        self.print_board(board)
+        if message.get("notice"):
+            print(f"\n[NOTICE] {message['notice']}")
+        if message.get("paused"):
+            # Opponent dropped: the server froze the game, so do not prompt.
+            self.awaiting_move = False
+            return True
+        if turn == self.role:
+            self.awaiting_move = True
+            return self.take_turn()
+        self.awaiting_move = False
+        if turn in ("X", "O"):
+            print(f"Waiting for {self.opponent_name} ({turn}) to move...")
+        return True
+
+    def on_state_resume(self, message):
+        """STATE_RESUME: restore role, board, scores and turn after a
+        reconnect (or when the opponent comes back)."""
+        board = message.get("board")
+        turn = message.get("active_turn")
+        if not self.is_valid_board(board):
+            print("[WARN] Ignoring STATE_RESUME with an invalid board.")
+            return True
+        self.role = message.get("assigned_role", self.role)
+        self.opponent_name = message.get("opponent_name", self.opponent_name)
+        self.update_scores(message)
+        print("\n=== Game Resumed ===")
+        print(f"You are {self.role}. Opponent: {self.opponent_name}")
+        if message.get("notice"):
+            print(f"[NOTICE] {message['notice']}")
         self.print_board(board)
         if turn == self.role:
             self.awaiting_move = True
@@ -248,7 +292,7 @@ class GameClient:
         while True:
             try:
                 raw = input(f"Your Turn ({self.role}) - enter 'row col' "
-                            "(0-2) or 'quit': ").strip().lower()
+                            "(0-2) or 'quit' to forfeit: ").strip().lower()
             except EOFError:
                 return None
             if raw in ("quit", "q"):
@@ -259,6 +303,14 @@ class GameClient:
                 if 0 <= row <= 2 and 0 <= col <= 2:
                     return row, col
             print("Invalid input. Example: 1 1 (row 1, column 1).")
+
+    def abort_connection(self):
+        """Close with a TCP reset (SO_LINGER 0) to mimic a dropped link."""
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+        except OSError:
+            pass
 
     def send_disconnect(self):
         """Tell the server we are leaving (ignore errors if it is gone)."""
