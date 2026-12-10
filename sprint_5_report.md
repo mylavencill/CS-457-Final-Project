@@ -17,25 +17,25 @@ Impairment was applied to the **R1 `Gi0/3` ↔ `mv-Server` `eth0`** link, so all
 2. Jitter: 20 ms
 3. Packet Loss Rate = 7%
 
-![CML link condition](screenshots/cml_link_condition.png)
+![CML link condition](cml_link_condition.png)
 
 
 ### 2. Wireshark Link Degradation Analysis
 
 #### TCP Retransmissions (`tcp.analysis.retransmission`)
 
-![Retransmissions](screenshots/wireshark_retransmissions.png)
+![Retransmissions](wireshark_retransmissions.png)
 
 
 #### Duplicate ACKs and Out-of-Order Delivery 
 
-![Duplicate ACKs](screenshots/wireshark_dupacks.png)
+![Duplicate ACKs](wireshark_dupacks.png)
 
 
 
 #### Timeouts and RTT / Delay Analysis
 
-![RTT graph](screenshots/wireshark_rtt_delay.png)
+![RTT graph](wireshark_rtt_delay.png)
 
 
 ### 3. Stateful Disconnect & Reconnect Testing
@@ -98,7 +98,7 @@ You are X. Opponent: Bob
 
 #### Succesful State Resumption
 
-![Succesful State Resumption](screenshots/state_comparison.png)
+![Succesful State Resumption](state_comparison.png)
 
 ---
 
